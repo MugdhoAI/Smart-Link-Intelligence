@@ -4,9 +4,13 @@ Link creation, redirection, password protection, and deletion
 """
 
 import os
+import re
 import sqlite3
 import csv
+import hmac
 import io
+import secrets
+import time
 from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from collections import Counter
@@ -14,17 +18,178 @@ from flask import Blueprint, current_app, render_template, request, redirect, ur
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from decorators import login_required, login_or_admin_required
-from database import query_db, execute_db
+from database import query_db, execute_db, get_user_preferences, prune_expired_visits
 from config import DATABASE, MEMBERSHIP_TIERS, RETURNING_WINDOW_HOURS, MULTI_CLICK_THRESHOLD, UPLOAD_FOLDER, ALLOWED_EXTENSIONS
 from utils import (
     generate_code, utcnow, get_link_password_hash, ensure_session, 
     get_client_ip, hash_value, detect_region, detect_device, 
     get_detailed_location, parse_browser, parse_os, get_isp_info,
     classify_behavior, detect_suspicious, decide_target, evaluate_state,
-    trust_score, attention_decay, country_to_continent, normalize_isp
+    trust_score, attention_decay, country_to_continent, normalize_isp, sanitize_csv_cell
 )
 
 links_bp = Blueprint('links', __name__)
+
+CAPTCHA_TTL_SECONDS = 300          # 5 minutes
+CAPTCHA_VERIFIED_TTL_SECONDS = 600 # 10 minutes
+CAPTCHA_MAX_ATTEMPTS = 5
+CAPTCHA_COOLDOWN_SECONDS = 300     # 5 minutes
+
+
+def _get_captcha_store(key):
+    store = session.get(key)
+    if not isinstance(store, dict):
+        store = {}
+    return store
+
+
+def _get_captcha_cooldown_remaining(link_id, now=None):
+    now = now if now is not None else time.time()
+    store = _get_captcha_store("ddos_captcha")
+    entry = store.get(str(link_id))
+    if not isinstance(entry, dict):
+        return 0
+    cooldown_until = entry.get("cooldown_until", 0)
+    if cooldown_until and cooldown_until > now:
+        return int(cooldown_until - now) + 1
+    return 0
+
+
+def _generate_captcha_challenge(link_id, force_refresh=False):
+    """Create or reuse a server-side math CAPTCHA bound to link_id."""
+    now = time.time()
+    store = _get_captcha_store("ddos_captcha")
+    key = str(link_id)
+    existing = store.get(key)
+
+    if isinstance(existing, dict):
+        cooldown_until = existing.get("cooldown_until", 0)
+        if cooldown_until and cooldown_until > now:
+            return None, int(cooldown_until - now) + 1
+
+        if (
+            not force_refresh
+            and existing.get("question")
+            and existing.get("answer") is not None
+            and existing.get("expires_at", 0) > now
+        ):
+            return existing["question"], 0
+
+    # Generate arithmetic operands with Python's secrets module
+    left = secrets.randbelow(12) + 1
+    right = secrets.randbelow(12) + 1
+    op = secrets.choice(["+", "-"])
+    if op == "-" and right > left:
+        left, right = right, left
+    answer = str(left + right if op == "+" else left - right)
+    question = f"What is {left} {op} {right}?"
+
+    # Preserve attempt count across refreshes so users cannot reset attempts infinitely
+    attempts = existing.get("attempts", 0) if isinstance(existing, dict) and existing.get("expires_at", 0) > now else 0
+
+    store[key] = {
+        "link_id": int(link_id),
+        "question": question,
+        "answer": answer,
+        "expires_at": now + CAPTCHA_TTL_SECONDS,
+        "attempts": attempts,
+        "cooldown_until": 0,
+    }
+    session["ddos_captcha"] = store
+    session.modified = True
+    return question, 0
+
+
+def _is_captcha_verified(link_id):
+    now = time.time()
+    verified_store = _get_captcha_store("ddos_captcha_verified")
+    entry = verified_store.get(str(link_id))
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("link_id") != int(link_id):
+        return False
+    expires_at = entry.get("expires_at", 0)
+    if expires_at > now:
+        return True
+    verified_store.pop(str(link_id), None)
+    session["ddos_captcha_verified"] = verified_store
+    session.modified = True
+    return False
+
+
+def _set_captcha_verified(link_id):
+    now = time.time()
+    verified_store = _get_captcha_store("ddos_captcha_verified")
+    verified_store[str(link_id)] = {
+        "link_id": int(link_id),
+        "expires_at": now + CAPTCHA_VERIFIED_TTL_SECONDS,
+    }
+    session["ddos_captcha_verified"] = verified_store
+    session.modified = True
+
+
+def _clear_captcha_challenge(link_id):
+    store = _get_captcha_store("ddos_captcha")
+    if str(link_id) in store:
+        store.pop(str(link_id), None)
+        session["ddos_captcha"] = store
+        session.modified = True
+
+_PREVIEW_BOT_RE = re.compile(
+    r"(?:"
+    r"facebookexternalhit|facebot|twitterbot|linkedinbot|telegrambot|"
+    r"discordbot|slackbot|skypeuripreview|whatsapp/\d|pinterestbot|redditbot|"
+    r"applebot|googlebot|bingbot|yandexbot|duckduckbot|baiduspider|"
+    r"embedly|vkshare|w3c_validator|link\s*preview|"
+    r"\b(?:bot|crawler|spider|slurp)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_preview_bot(user_agent: str) -> bool:
+    """Return True for link-preview/crawler bots, without catching in-app browsers."""
+    if not user_agent:
+        return False
+    return bool(_PREVIEW_BOT_RE.search(user_agent))
+
+
+def detect_ua_referrer(user_agent: str) -> str:
+    """Detect social app referrer from User-Agent without misclassifying Android WebView."""
+    ua_lower = (user_agent or "").lower()
+    if "instagram" in ua_lower:
+        return "Instagram"
+    if any(
+        x in ua_lower
+        for x in ("fban", "fbav", "fb_iab", "fbios", "messenger", "fb4a")
+    ):
+        return "Facebook"
+    if any(x in ua_lower for x in ("whatsapp", "wa/")):
+        return "WhatsApp"
+    if any(x in ua_lower for x in ("twitter", "twitterbot")):
+        return "Twitter"
+    if "linkedin" in ua_lower:
+        return "LinkedIn"
+    if "telegram" in ua_lower:
+        return "Telegram"
+    return ""
+
+
+def parse_max_clicks(raw):
+    """Return (value, error). Empty means no cap."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, None
+    if isinstance(raw, bool):
+        return None, "Max clicks must be at least 1"
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, "Max clicks must be at least 1"
+    if isinstance(raw, float) and not raw.is_integer():
+        return None, "Max clicks must be at least 1"
+    if value < 1:
+        return None, "Max clicks must be at least 1"
+    return value, None
 
 
 @links_bp.route("/create", methods=["POST"])
@@ -58,8 +223,11 @@ def create():
     else:
         expires_at = None
 
+    preferences = get_user_preferences(g.user["id"])
+
     # Enforce Feature Restrictions for Free Users
-    requested_rule = data.get("behavior_rule", "standard")
+    requested_rule = data.get("behavior_rule") or preferences["default_behavior"]
+    data["behavior_rule"] = requested_rule
     if user_tier == "free" and requested_rule in ["progression", "password_protected"]:
         data["behavior_rule"] = "standard"
         data["returning_url"] = ""
@@ -69,6 +237,16 @@ def create():
     primary_url = data.get("primary_url")
     if not primary_url:
         flash("Primary URL is required", "danger")
+        return redirect(url_for("main.index"))
+
+    max_clicks, max_clicks_error = parse_max_clicks(data.get("max_clicks"))
+    if max_clicks_error:
+        flash(max_clicks_error, "danger")
+        return redirect(url_for("main.index"))
+
+    if not preferences["auto_generate_codes"] and not data.get("code"):
+        flash("Custom alias is required because auto-generate link codes "
+              "is turned off in your preferences", "danger")
         return redirect(url_for("main.index"))
 
     code = data.get("code") or generate_code()
@@ -126,8 +304,8 @@ def create():
                 (code, primary_url, returning_url, cta_url,
                  behavior_rule, created_at, state, user_id, 
                  behavior_rule_id, security_profile_id, password_hash, expires_at,
-                 preview_image, preview_title, preview_description)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 preview_image, preview_title, preview_description, max_clicks)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 code,
@@ -145,6 +323,7 @@ def create():
                 preview_image,
                 preview_title,
                 preview_description,
+                max_clicks,
             ],
         )
     except sqlite3.IntegrityError as e:
@@ -167,6 +346,277 @@ def create():
     return redirect(url_for("main.index"))
 
 
+@links_bp.route("/r/<code>/verify-captcha", methods=["POST"])
+def verify_captcha(code):
+    """Verify server-side math CAPTCHA for Level 3 DDoS-protected links."""
+    from ddos_protection import DDoSProtection
+
+    link = query_db("SELECT * FROM links WHERE code = ?", [code], one=True)
+    if not link:
+        abort(404)
+
+    paused_response = _link_paused_response(link)
+    if paused_response is not None:
+        return paused_response
+
+    ddos_protection = current_app.extensions.setdefault("ddos", DDoSProtection(DATABASE))
+    is_protected, protection_status = ddos_protection.is_link_protected(link["id"])
+
+    # Never bypass Level 4 or Level 5 protection
+    if is_protected and protection_status == "disabled":
+        flash("This link has been temporarily disabled due to suspicious activity.", "warning")
+        return render_template(
+            "ddos_blocked.html",
+            message="Link Disabled",
+            description="This link has been automatically disabled due to detected DDoS attacks.",
+        ), 403
+    if is_protected and protection_status == "temporary_disabled":
+        flash("This link is temporarily unavailable due to high traffic.", "warning")
+        return render_template(
+            "ddos_blocked.html",
+            message="Temporarily Unavailable",
+            description="This link is temporarily disabled due to unusual traffic patterns. Please try again later.",
+        ), 403
+    if not is_protected or protection_status != "captcha_required":
+        return redirect(url_for("links.redirect_link", code=code))
+
+    now = time.time()
+    store = _get_captcha_store("ddos_captcha")
+    key = str(link["id"])
+    entry = store.get(key)
+
+    # Check active cooldown
+    if isinstance(entry, dict):
+        cooldown_until = entry.get("cooldown_until", 0)
+        if cooldown_until and cooldown_until > now:
+            remaining = int(cooldown_until - now) + 1
+            return render_template(
+                "ddos_blocked.html",
+                message="Verification Required",
+                description="Too many failed verification attempts. Please wait before trying again.",
+                captcha_required=True,
+                captcha_question=None,
+                captcha_cooldown=remaining,
+                captcha_error="Verification temporarily locked due to repeated failed attempts.",
+                link_code=code,
+            ), 429
+
+    # Missing, mismatched, or expired challenge
+    if (
+        not isinstance(entry, dict)
+        or entry.get("link_id") != int(link["id"])
+        or entry.get("answer") is None
+        or entry.get("expires_at", 0) <= now
+    ):
+        question, cooldown_remaining = _generate_captcha_challenge(link["id"], force_refresh=True)
+        return render_template(
+            "ddos_blocked.html",
+            message="Verification Required",
+            description="Please solve the security check below to access this link.",
+            captcha_required=True,
+            captcha_question=question,
+            captcha_cooldown=cooldown_remaining,
+            captcha_error="Your verification challenge has expired. Please solve the new question.",
+            link_code=code,
+        ), 400
+
+    submitted = (request.form.get("captcha_answer") or "").strip()
+    expected = str(entry.get("answer", "")).strip()
+
+    if submitted and hmac.compare_digest(submitted, expected):
+        # Consume the challenge and grant short-lived per-link session verification
+        _clear_captcha_challenge(link["id"])
+        _set_captcha_verified(link["id"])
+        return redirect(url_for("links.redirect_link", code=code))
+
+    # Failed attempt: increment and apply cooldown after CAPTCHA_MAX_ATTEMPTS
+    attempts = int(entry.get("attempts", 0)) + 1
+    entry["attempts"] = attempts
+    if attempts >= CAPTCHA_MAX_ATTEMPTS:
+        entry["cooldown_until"] = now + CAPTCHA_COOLDOWN_SECONDS
+        entry["answer"] = None
+        entry["question"] = None
+        store[key] = entry
+        session["ddos_captcha"] = store
+        session.modified = True
+        return render_template(
+            "ddos_blocked.html",
+            message="Verification Required",
+            description="Too many failed verification attempts. Please wait before trying again.",
+            captcha_required=True,
+            captcha_question=None,
+            captcha_cooldown=CAPTCHA_COOLDOWN_SECONDS,
+            captcha_error="Maximum attempts exceeded. Please wait before trying again.",
+            link_code=code,
+        ), 429
+
+    store[key] = entry
+    session["ddos_captcha"] = store
+    session.modified = True
+    remaining_attempts = CAPTCHA_MAX_ATTEMPTS - attempts
+    return render_template(
+        "ddos_blocked.html",
+        message="Verification Required",
+        description="Please solve the security check below to access this link.",
+        captcha_required=True,
+        captcha_question=entry.get("question"),
+        captcha_cooldown=0,
+        captcha_error=f"Incorrect answer. Please try again ({remaining_attempts} attempt(s) remaining).",
+        link_code=code,
+    ), 400
+
+
+def _link_owner(link):
+    """Return the owner row (tier / premium flags) for a link."""
+    return query_db(
+        "SELECT membership_tier, is_premium FROM users WHERE id = ?",
+        [link["user_id"]], one=True,
+    )
+
+
+PAUSED_STATE = "Paused"
+
+
+def _link_is_paused(link):
+    """Return True when the owner has manually paused the link (#61)."""
+    keys = link.keys()
+    if "manually_paused" in keys and link["manually_paused"]:
+        return True
+    return link["state"] == PAUSED_STATE
+
+
+def _link_paused_response(link):
+    """Return the paused notice for a manually paused link, else None.
+
+    Shared by every public entry point (/r, /p, /ads, captcha verification) so a
+    paused link never redirects, shows ads, or logs a visit.
+    """
+    if _link_is_paused(link):
+        return render_template("link_paused.html"), 403
+    return None
+
+
+def _link_expiry_response(link):
+    """Return a redirect response if the link has expired or hit its click cap, else None.
+
+    Shared by redirect_link() and password_protected() so password-protected links
+    expire exactly like regular links.
+    """
+    # Check Expiration
+    if link["expires_at"]:
+        try:
+            expires_at = datetime.fromisoformat(link["expires_at"])
+            if utcnow() > expires_at:
+                flash("This link has expired.", "warning")
+                return redirect(url_for("main.landing"))
+        except ValueError:
+            pass  # Invalid date format, ignore
+
+    # Check click cap: reached cap is treated as expired
+    max_clicks = link["max_clicks"] if "max_clicks" in link.keys() else None
+    if max_clicks is not None:
+        click_count = query_db(
+            "SELECT COUNT(*) as count FROM visits WHERE link_id = ?",
+            [link["id"]], one=True,
+        )["count"]
+        if click_count >= max_clicks:
+            flash("This link has reached its click limit and has expired.", "warning")
+            return redirect(url_for("main.landing"))
+
+    return None
+
+
+def _ddos_protection_response(link, code, link_owner):
+    """Run the owner's DDoS detection, protection status and per-IP rate limit checks.
+
+    Returns a blocked/CAPTCHA response when the visitor must not proceed, else None.
+    Shared by redirect_link() and password_protected() so password-protected links
+    cannot bypass DDoS protection or rate limiting.
+    """
+    from ddos_protection import DDoSProtection
+
+    tier_name = link_owner["membership_tier"] if link_owner and link_owner["membership_tier"] else "free"
+    tier_config = MEMBERSHIP_TIERS.get(tier_name, MEMBERSHIP_TIERS["free"])
+    if not tier_config["ddos_protection"]:
+        return None
+
+    ip_address = get_client_ip()
+    ddos_protection = current_app.extensions.setdefault("ddos", DDoSProtection(DATABASE))
+
+    # DDoS Detection - Run this BEFORE blocking to allow escalation to Level 5
+    is_ddos, ddos_reason, new_protection_level = ddos_protection.detect_ddos_attack(link["id"])
+    if is_ddos:
+        current_level = link['protection_level']
+        # Only apply if new level is higher than current
+        if new_protection_level > current_level:
+            protection_action = ddos_protection.apply_protection(link["id"], new_protection_level)
+
+            if protection_action in ['link_disabled', 'temporary_disabled']:
+                flash("This link has been automatically protected due to suspicious activity.", "warning")
+                return render_template("ddos_blocked.html",
+                                    message="Link Protected",
+                                    description="This link has been automatically protected due to detected attacks.")
+
+    # Check if link is under protection
+    is_protected, protection_status = ddos_protection.is_link_protected(link["id"])
+    if is_protected:
+        if protection_status == 'disabled':
+            flash("This link has been temporarily disabled due to suspicious activity.", "warning")
+            return render_template("ddos_blocked.html",
+                                message="Link Disabled",
+                                description="This link has been automatically disabled due to detected DDoS attacks.")
+        elif protection_status == 'temporary_disabled':
+            flash("This link is temporarily unavailable due to high traffic.", "warning")
+            return render_template("ddos_blocked.html",
+                                message="Temporarily Unavailable",
+                                description="This link is temporarily disabled due to unusual traffic patterns. Please try again later.")
+        elif protection_status == 'captcha_required':
+            if not _is_captcha_verified(link["id"]):
+                force_refresh = request.args.get("refresh_captcha") == "1"
+                question, cooldown_remaining = _generate_captcha_challenge(
+                    link["id"], force_refresh=force_refresh
+                )
+                return render_template(
+                    "ddos_blocked.html",
+                    message="Verification Required",
+                    description="Please solve the security check below to access this link.",
+                    captcha_required=True,
+                    captcha_question=question,
+                    captcha_cooldown=cooldown_remaining,
+                    captcha_error=None,
+                    link_code=code,
+                )
+
+    # Rate limiting check (Runs if link is not globally blocked)
+    rate_allowed, rate_status = ddos_protection.check_rate_limit(ip_address, link["id"])
+    if not rate_allowed:
+        if rate_status == 'rate_limited':
+            flash("Too many requests. Please slow down.", "warning")
+            return render_template("ddos_blocked.html",
+                                message="Rate Limited",
+                                description="You're making requests too quickly. Please wait a moment and try again.")
+        elif rate_status == 'burst_attack':
+            flash("Suspicious activity detected.", "danger")
+            return render_template("ddos_blocked.html",
+                                message="Blocked",
+                                description="Suspicious activity detected from your connection.")
+
+    return None
+
+
+def _get_link_behavior_rule(link):
+    """Return the link's own behavior rule, falling back to the owner's default rule."""
+    behavior_rule = None
+    if link["behavior_rule_id"]:
+        behavior_rule = query_db("SELECT * FROM behavior_rules WHERE id = ?", [link["behavior_rule_id"]], one=True)
+
+    if not behavior_rule:
+        # Fallback to user's default behavioral rule
+        behavior_rule = query_db("SELECT * FROM behavior_rules WHERE user_id = ? AND is_default = 1", [link["user_id"]], one=True)
+
+    return behavior_rule
+
+
 @links_bp.route("/r/<code>")
 def redirect_link(code):
     """Redirect to target URL based on link behavior"""
@@ -178,81 +628,32 @@ def redirect_link(code):
     if not link:
         abort(404)
 
-    # Check if link is password protected - ALWAYS require password
+    # Manually paused links show a notice instead of redirecting (#61)
+    paused_response = _link_paused_response(link)
+    if paused_response is not None:
+        return paused_response
+
+    # Check Expiration / click cap (applies to password-protected links too)
+    expiry_response = _link_expiry_response(link)
+    if expiry_response is not None:
+        return expiry_response
+
+    link_owner = _link_owner(link)
+
+    # Check if link is password protected - ALWAYS require password.
+    # The DDoS / rate-limit checks run on the password page itself
+    # (password_protected), so each visit is counted exactly once.
     password_hash = get_link_password_hash(link)
     if password_hash:
-        # Always redirect to password page for password-protected links
         return redirect(url_for("links.password_protected", code=code))
 
-    # Check Expiration
-    if link["expires_at"]:
-        try:
-            expires_at = datetime.fromisoformat(link["expires_at"])
-            if utcnow() > expires_at:
-                flash("This link has expired.", "warning")
-                return redirect(url_for("main.landing"))
-        except ValueError:
-            pass  # Invalid date format, ignore
-
     # DDoS Protection Check
-    link_owner = query_db("SELECT membership_tier, is_premium FROM users WHERE id = ?", [link["user_id"]], one=True)
-    tier_name = link_owner["membership_tier"] if link_owner and link_owner["membership_tier"] else "free"
-    
-    tier_config = MEMBERSHIP_TIERS.get(tier_name, MEMBERSHIP_TIERS["free"])
-    has_ddos_protection = tier_config["ddos_protection"]
-
     ip_address = get_client_ip()
     ip_hash = hash_value(ip_address)
 
-    if has_ddos_protection:
-        ddos_protection = current_app.extensions.setdefault("ddos", DDoSProtection(DATABASE))
-        
-        # DDoS Detection - Run this BEFORE blocking to allow escalation to Level 5
-        is_ddos, ddos_reason, new_protection_level = ddos_protection.detect_ddos_attack(link["id"])
-        if is_ddos:
-            current_level = link['protection_level']
-            # Only apply if new level is higher than current
-            if new_protection_level > current_level:
-                protection_action = ddos_protection.apply_protection(link["id"], new_protection_level)
-                
-                if protection_action in ['link_disabled', 'temporary_disabled']:
-                    flash("This link has been automatically protected due to suspicious activity.", "warning")
-                    return render_template("ddos_blocked.html", 
-                                        message="Link Protected", 
-                                        description="This link has been automatically protected due to detected attacks.")
-
-        # Check if link is under protection
-        is_protected, protection_status = ddos_protection.is_link_protected(link["id"])
-        if is_protected:
-            if protection_status == 'disabled':
-                flash("This link has been temporarily disabled due to suspicious activity.", "warning")
-                return render_template("ddos_blocked.html", 
-                                    message="Link Disabled", 
-                                    description="This link has been automatically disabled due to detected DDoS attacks.")
-            elif protection_status == 'temporary_disabled':
-                flash("This link is temporarily unavailable due to high traffic.", "warning")
-                return render_template("ddos_blocked.html", 
-                                    message="Temporarily Unavailable", 
-                                    description="This link is temporarily disabled due to unusual traffic patterns. Please try again later.")
-            elif protection_status == 'captcha_required':
-                flash("Please verify you're human to continue.", "info")
-                return render_template("ddos_blocked.html", 
-                                    message="Verification Required", 
-                                    description="Please verify you're human to access this link.")
-        
-        # Rate limiting check (Runs if link is not globally blocked)
-        rate_allowed, rate_status = ddos_protection.check_rate_limit(ip_address, link["id"])
-        if not rate_allowed:
-            if rate_status == 'rate_limited':
-                flash("Too many requests. Please slow down.", "warning")
-                return render_template("ddos_blocked.html", 
-                                    message="Rate Limited", 
-                                    description="You're making requests too quickly. Please wait a moment and try again.")
-            elif rate_status == 'burst_attack':
-                flash("Suspicious activity detected.", "danger")
-                return render_template("ddos_blocked.html", 
-                                    message="Blocked", 
-                                    description="Suspicious activity detected from your connection.")
+    ddos_response = _ddos_protection_response(link, code, link_owner)
+    if ddos_response is not None:
+        return ddos_response
 
     sess_id = ensure_session()
     user_agent = request.headers.get("User-Agent", "unknown")[:255]
@@ -282,46 +683,7 @@ def redirect_link(code):
     # 2. Check User-Agent for social media apps (they often strip referrer)
     # This takes priority over HTTP Referer to detect WhatsApp, Instagram, etc.
     if not referrer:
-        ua_lower = user_agent.lower()
-        
-        # WhatsApp detection - comprehensive patterns
-        # WhatsApp uses different User-Agents depending on platform:
-        # - Android: Contains "WhatsApp" or "wv)" (WebView)
-        # - iOS: Often just shows as Safari but with specific patterns
-        # - Desktop: May show as Chrome/Edge
-        if any(x in ua_lower for x in [
-            'whatsapp',           # Direct WhatsApp identifier
-            'wa/',                # WhatsApp short form
-            'wv)',                # Android WebView (commonly used by WhatsApp)
-        ]):
-            referrer = 'WhatsApp'
-        
-        # Instagram detection
-        elif 'instagram' in ua_lower:
-            referrer = 'Instagram'
-        
-        # Facebook detection - covers app and messenger
-        elif any(x in ua_lower for x in [
-            'fban',               # Facebook App
-            'fbav',               # Facebook App Version
-            'fb_iab',             # Facebook In-App Browser
-            'fbios',              # Facebook iOS
-            'messenger',          # Facebook Messenger
-            'fb4a',               # Facebook for Android
-        ]):
-            referrer = 'Facebook'
-        
-        # Twitter/X detection
-        elif any(x in ua_lower for x in ['twitter', 'twitterbot']):
-            referrer = 'Twitter'
-        
-        # LinkedIn detection
-        elif 'linkedin' in ua_lower:
-            referrer = 'LinkedIn'
-        
-        # Telegram detection
-        elif 'telegram' in ua_lower:
-            referrer = 'Telegram'
+        referrer = detect_ua_referrer(user_agent)
     
     # 3. Check HTTP Referer header
     if not referrer:
@@ -388,26 +750,14 @@ def redirect_link(code):
     ddos_rules = ddos_protection.get_link_rules(link["id"])
     
     # Get behavior rule settings (separate from security profile)
-    behavior_rule = None
-    if link["behavior_rule_id"]:
-        behavior_rule = query_db("SELECT * FROM behavior_rules WHERE id = ?", [link["behavior_rule_id"]], one=True)
-    
-    if not behavior_rule:
-        # Fallback to user's default behavioral rule
-        behavior_rule = query_db("SELECT * FROM behavior_rules WHERE user_id = ? AND is_default = 1", [link["user_id"]], one=True)
+    behavior_rule = _get_link_behavior_rule(link)
     
     behavior, per_session_count = classify_behavior(link["id"], sess_id, visits, now, dict(behavior_rule) if behavior_rule else None)
     suspicious = detect_suspicious(visits, now, ip_hash, ddos_rules)
     target_url = decide_target(link, behavior, per_session_count)
 
     # Bot Detection - Filter out preview bots to prevent double counting
-    # Case-insensitive and broader matching
-    ua_lower = user_agent.lower()
-    bot_keywords = [
-        'whatsapp', 'telegram', 'facebook', 'twitter', 'linkedin', 
-        'discord', 'skype', 'slack', 'bot', 'crawl', 'spider', 'preview'
-    ]
-    is_bot = any(keyword in ua_lower for keyword in bot_keywords)
+    is_bot = is_preview_bot(user_agent)
     
     # DEBUG: Print to console to verify (will show in server logs)
     if is_bot:
@@ -415,7 +765,11 @@ def redirect_link(code):
     else:
         print(f"DEBUG: Real User? UA='{user_agent}' -> LOGGING visit.")
 
-    if not is_bot:
+    if not is_bot and _link_is_paused(link):
+        # Defensive: a paused link is blocked before this point, but never let
+        # state evaluation rewrite a manual pause.
+        new_state = link["state"]
+    elif not is_bot:
         execute_db(
             """
             INSERT INTO visits
@@ -544,7 +898,12 @@ def show_ads(code):
     if not link:
         flash("Link not found", "danger")
         return redirect(url_for("main.index"))
-    
+
+    # A paused link must not continue through the ads interstitial (#61)
+    paused_response = _link_paused_response(link)
+    if paused_response is not None:
+        return paused_response
+
     # Get active ads
     ads_data = query_db(
         """
@@ -620,7 +979,23 @@ def password_protected(code):
         password_hash = get_link_password_hash(link)
         if not password_hash:
             return redirect(url_for("links.redirect_link", code=code))
-        
+
+        # Manually paused links show a notice instead of the password form (#61)
+        paused_response = _link_paused_response(link)
+        if paused_response is not None:
+            return paused_response
+
+        # Enforce expiration / click cap before showing the password form or
+        # accepting a password (password-protected links must expire too).
+        expiry_response = _link_expiry_response(link)
+        if expiry_response is not None:
+            return expiry_response
+
+        # Enforce the same DDoS protection and rate limits as regular links.
+        ddos_response = _ddos_protection_response(link, code, _link_owner(link))
+        if ddos_response is not None:
+            return ddos_response
+
         if request.method == "POST":
             password = request.form.get("password", "").strip()
             
@@ -691,28 +1066,21 @@ def password_protected(code):
                     [link["id"]],
                 )
                 
-                # Get the link owner's default behavior rule
-                behavior_rule = query_db(
-                    """
-                    SELECT * FROM behavior_rules 
-                    WHERE user_id = ? AND is_default = 1
-                    """,
-                    [link["user_id"]], one=True
-                )
-                
-                behavior, per_session_count = classify_behavior(link["id"], sess_id, visits, now, behavior_rule)
-                suspicious = detect_suspicious(visits, now, ip_hash)
+                # Get behavior rule settings: the link's own rule, else the owner's default
+                behavior_rule = _get_link_behavior_rule(link)
+
+                from ddos_protection import DDoSProtection
+                ddos_protection = current_app.extensions.setdefault("ddos", DDoSProtection(DATABASE))
+                ddos_rules = ddos_protection.get_link_rules(link["id"])
+
+                behavior, per_session_count = classify_behavior(link["id"], sess_id, visits, now, dict(behavior_rule) if behavior_rule else None)
+                suspicious = detect_suspicious(visits, now, ip_hash, ddos_rules)
                 target_url = decide_target(link, behavior, per_session_count)
                 
 
                 
                 # Bot Detection
-                ua_lower = user_agent.lower()
-                bot_keywords = [
-                    'whatsapp', 'telegram', 'facebook', 'twitter', 'linkedin', 
-                    'discord', 'skype', 'slack', 'bot', 'crawl', 'spider', 'preview'
-                ]
-                is_bot = any(keyword in ua_lower for keyword in bot_keywords)
+                is_bot = is_preview_bot(user_agent)
 
                 if is_bot:
                     print(f"DEBUG: Bot detected (Password)! UA='{user_agent}' -> IGNORING visit.")
@@ -802,6 +1170,8 @@ def delete_link(link_id):
         execute_db("DELETE FROM visits WHERE link_id = ?", [link_id])
         # Delete DDoS events
         execute_db("DELETE FROM ddos_events WHERE link_id = ?", [link_id])
+        # Delete ad impressions referencing this link
+        execute_db("DELETE FROM ad_impressions WHERE link_id = ?", [link_id])
         # Delete the link
         execute_db("DELETE FROM links WHERE id = ?", [link_id])
         
@@ -810,20 +1180,194 @@ def delete_link(link_id):
     except Exception as e:
         return jsonify({"success": False, "message": f"Error deleting link: {str(e)}"}), 500
 
+
+def _parse_optional_id(value, field_label):
+    """Parse an optional positive integer id from JSON.
+
+    Returns (id_or_None, error_message). Empty string / None means "clear".
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        return None, f"Invalid {field_label}"
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None, None
+        if not (stripped.isascii() and stripped.isdigit()):
+            return None, f"Invalid {field_label}"
+        parsed = int(stripped)
+    else:
+        return None, f"Invalid {field_label}"
+    if parsed < 1 or parsed > (1 << 63) - 1:
+        return None, f"Invalid {field_label}"
+    return parsed, None
+
+
+def _parse_expires_at(value):
+    """Parse an optional expiry timestamp from JSON.
+
+    Accepts ISO 8601 strings ("YYYY-MM-DDTHH:MM" from datetime-local inputs,
+    with optional seconds and a "Z"/offset suffix), also separated by a space.
+    Aware values are converted to naive UTC to match how expires_at is stored
+    and compared (utcnow()). Returns (iso_or_None, error).
+    """
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        return None, "Expiration must be a date/time string"
+    raw = value.strip()
+    if not raw:
+        return None, None
+    if len(raw) > 40:
+        return None, "Invalid expiration date/time"
+    candidate = raw.replace(" ", "T", 1)
+    if candidate.endswith(("Z", "z")):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError:
+        return None, "Invalid expiration date/time"
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed.isoformat(), None
+
+
+def _clean_preview_text(value, limit, label):
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        return None, f"{label} must be text"
+    cleaned = value.strip()
+    if len(cleaned) > limit:
+        return None, f"{label} must be at most {limit} characters"
+    return cleaned or None, None
+
+
+def _clean_preview_image(value):
+    """Validate a preview image reference: an http(s) URL or a stored upload name."""
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        return None, "Preview image must be text"
+    cleaned = value.strip()
+    if not cleaned:
+        return None, None
+    if len(cleaned) > 2048:
+        return None, "Preview image URL is too long"
+    lowered = cleaned.lower()
+    if "://" in cleaned or lowered.startswith(("http:", "https:", "javascript:", "data:")):
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return None, "Preview image URL must be an http:// or https:// URL"
+        return cleaned, None
+    # Stored upload filename (set when the link was created with an upload)
+    if cleaned != secure_filename(cleaned):
+        return None, "Preview image URL must be an http:// or https:// URL"
+    return cleaned, None
+
+
+# Link pause / resume route (#61)
+@links_bp.route("/toggle-link/<int:link_id>", methods=["POST"])
+@login_required
+def toggle_link(link_id):
+    """Pause an active link, or resume a manually paused link (owner only)."""
+    from admin_panel import track_user_activity
+
+    link = query_db(
+        "SELECT * FROM links WHERE id = ? AND user_id = ?",
+        [link_id, g.user["id"]], one=True,
+    )
+    if not link:
+        return jsonify({"success": False, "message": "Link not found"}), 404
+
+    if _link_is_paused(link):
+        if link["auto_disabled"]:
+            return jsonify({
+                "success": False,
+                "message": (
+                    "This link was auto-disabled by DDoS protection. "
+                    "Recover it from the DDoS dashboard before resuming."
+                ),
+                "state": PAUSED_STATE,
+            }), 409
+        # Restore the activity-based state the link would have otherwise.
+        restored = evaluate_state(link_id, utcnow())
+        execute_db(
+            "UPDATE links SET manually_paused = 0, state = ? WHERE id = ? AND user_id = ?",
+            [restored, link_id, g.user["id"]],
+        )
+        track_user_activity(g.user["id"], "resume_link", f"Resumed link: {link['code']}")
+        return jsonify({
+            "success": True, "paused": False, "state": restored,
+            "message": f"Link '{link['code']}' has been resumed",
+        })
+
+    new_state = PAUSED_STATE if not link["auto_disabled"] else link["state"]
+    execute_db(
+        "UPDATE links SET manually_paused = 1, state = ? WHERE id = ? AND user_id = ?",
+        [new_state, link_id, g.user["id"]],
+    )
+    track_user_activity(g.user["id"], "pause_link", f"Paused link: {link['code']}")
+    return jsonify({
+        "success": True, "paused": True, "state": new_state,
+        "message": f"Link '{link['code']}' has been paused",
+    })
+
+
 # Link Update Route
 @links_bp.route("/update-link", methods=["POST"])
 @login_required
 def update_link():
     """Update an existing link's redirect URLs"""
     try:
-        data = request.get_json()
-        link_id = data.get("id")
-        primary_url = data.get("primary_url", "").strip()
-        returning_url = data.get("returning_url", "").strip()
-        cta_url = data.get("cta_url", "").strip()
-        
-        if not link_id or not primary_url:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "message": "Invalid JSON payload"}), 400
+
+        raw_link_id = data.get("id")
+        if isinstance(raw_link_id, bool):
+            return jsonify({"success": False, "message": "Invalid link ID"}), 400
+        if isinstance(raw_link_id, int):
+            link_id = raw_link_id
+        elif isinstance(raw_link_id, str):
+            stripped_id = raw_link_id.strip()
+            if not stripped_id or not (stripped_id.isascii() and stripped_id.isdigit()):
+                return jsonify({"success": False, "message": "Invalid link ID"}), 400
+            try:
+                link_id = int(stripped_id)
+            except (ValueError, TypeError):
+                return jsonify({"success": False, "message": "Invalid link ID"}), 400
+        else:
+            return jsonify({"success": False, "message": "Invalid link ID"}), 400
+
+        if link_id < 1 or link_id > (1 << 63) - 1:
+            return jsonify({"success": False, "message": "Invalid link ID"}), 400
+
+        raw_primary_url = data.get("primary_url")
+        raw_returning_url = data.get("returning_url", "")
+        raw_cta_url = data.get("cta_url", "")
+
+        if (
+            not isinstance(raw_primary_url, str)
+            or not isinstance(raw_returning_url, str)
+            or not isinstance(raw_cta_url, str)
+        ):
+            return jsonify({"success": False, "message": "URL fields must be strings"}), 400
+
+        primary_url = raw_primary_url.strip()
+        returning_url = raw_returning_url.strip()
+        cta_url = raw_cta_url.strip()
+
+        if not primary_url:
             return jsonify({"success": False, "message": "Link ID and Primary URL are required"}), 400
+
+        max_clicks_present = "max_clicks" in data
+        max_clicks, max_clicks_error = parse_max_clicks(data.get("max_clicks"))
+        if max_clicks_error:
+            return jsonify({"success": False, "message": max_clicks_error}), 400
             
         behavior_rule = data.get("behavior_rule")
         password = data.get("password")
@@ -861,6 +1405,72 @@ def update_link():
                     update_fields.append("password_hash = ?")
                     update_values.append(password_hash)
         
+        if max_clicks_present:
+            update_fields.append("max_clicks = ?")
+            update_values.append(max_clicks)
+
+        # Optional editable settings (#61): preview metadata, assigned behavior
+        # rule / security profile, and expiration. Only keys present in the
+        # payload are changed, so existing clients keep their current behavior.
+        for key, limit, label, column in (
+            ("preview_title", 200, "Preview title", "preview_title"),
+            ("preview_description", 500, "Preview description", "preview_description"),
+        ):
+            if key in data:
+                cleaned, error = _clean_preview_text(data.get(key), limit, label)
+                if error:
+                    return jsonify({"success": False, "message": error}), 400
+                update_fields.append(f"{column} = ?")
+                update_values.append(cleaned)
+
+        if "preview_image" in data or "preview_image_url" in data:
+            raw_image = data.get("preview_image") if "preview_image" in data else data.get("preview_image_url")
+            cleaned, error = _clean_preview_image(raw_image)
+            if error:
+                return jsonify({"success": False, "message": error}), 400
+            update_fields.append("preview_image = ?")
+            update_values.append(cleaned)
+
+        if "behavior_rule_id" in data:
+            rule_id, error = _parse_optional_id(data.get("behavior_rule_id"), "behavior rule")
+            if error:
+                return jsonify({"success": False, "message": error}), 400
+            if rule_id is not None:
+                owned = query_db(
+                    "SELECT id FROM behavior_rules WHERE id = ? AND user_id = ?",
+                    [rule_id, g.user["id"]], one=True,
+                )
+                if not owned:
+                    return jsonify({"success": False, "message": "Behavior rule not found"}), 400
+            update_fields.append("behavior_rule_id = ?")
+            update_values.append(rule_id)
+
+        if "security_profile_id" in data:
+            profile_id, error = _parse_optional_id(data.get("security_profile_id"), "security profile")
+            if error:
+                return jsonify({"success": False, "message": error}), 400
+            if profile_id is not None:
+                if user_tier != "elite_pro":
+                    return jsonify({
+                        "success": False,
+                        "message": "Security profiles are an Elite Pro feature.",
+                    }), 403
+                owned = query_db(
+                    "SELECT id FROM security_profiles WHERE id = ? AND user_id = ?",
+                    [profile_id, g.user["id"]], one=True,
+                )
+                if not owned:
+                    return jsonify({"success": False, "message": "Security profile not found"}), 400
+            update_fields.append("security_profile_id = ?")
+            update_values.append(profile_id)
+
+        if "expires_at" in data:
+            expires_at, error = _parse_expires_at(data.get("expires_at"))
+            if error:
+                return jsonify({"success": False, "message": error}), 400
+            update_fields.append("expires_at = ?")
+            update_values.append(expires_at)
+
         update_values.append(link_id)
         
         from database import execute_db
@@ -880,6 +1490,32 @@ def update_link():
         return jsonify({"success": False, "message": "An error occurred while updating the link"}), 500
 
 # Analytics routes (temporarily placed here due to file system issues)
+def _compute_week_trend(current_count, previous_count):
+    """Compute 7-day vs prior 7-day percentage delta for analytics metric cards."""
+    if previous_count <= 0:
+        return {
+            "has_prior": False,
+            "pct": None,
+            "direction": "flat",
+            "label": "No prior week data",
+        }
+    pct = round(((current_count - previous_count) / previous_count) * 100)
+    direction = "up" if pct > 0 else ("down" if pct < 0 else "flat")
+    sign = "+" if pct > 0 else ""
+    return {
+        "has_prior": True,
+        "pct": pct,
+        "direction": direction,
+        "label": f"{sign}{pct}%",
+    }
+
+
+def _can_view_link_analytics(link):
+    """Allow link owners and authenticated administrators to view analytics."""
+    user = g.get("user")
+    return bool(session.get("admin_uid") or (user and link["user_id"] == user["id"]))
+
+
 @links_bp.route("/links/<code>")
 @login_or_admin_required
 def analytics(code):
@@ -887,11 +1523,14 @@ def analytics(code):
     # Import here to avoid circular imports
     from admin_panel import track_user_activity, log_admin_activity
     
-    is_admin = session.get("admin_uid") is not None
+    is_admin = bool(session.get("admin_uid"))
     try:
         link = query_db("SELECT * FROM links WHERE code = ?", [code], one=True)
-        if not link:
-            abort(404)
+        if not link or not _can_view_link_analytics(link):
+            return "Link not found", 404
+
+        if link["user_id"]:
+            prune_expired_visits(link["user_id"])
 
         if g.get("user"):
             track_user_activity(g.user["id"], "view_analytics", f"Viewed analytics for link: {code}")
@@ -954,7 +1593,7 @@ def analytics(code):
         # Charts and attention use the full history. Only keep session
         # counters for the displayed rows, including their older visits.
         visits_raw = query_db(
-            "SELECT ts, session_id, is_suspicious FROM visits "
+            "SELECT ts, session_id, ip_hash, is_suspicious FROM visits "
             "WHERE link_id = ? ORDER BY ts ASC",
             [link["id"]],
         )
@@ -964,11 +1603,25 @@ def analytics(code):
         suspicious_count = 0
         local_days = []
         local_hours = []
+        seven_days_ago = now - timedelta(days=7)
+        fourteen_days_ago = now - timedelta(days=14)
+        current_clicks = 0
+        previous_clicks = 0
+        current_visitors = set()
+        previous_visitors = set()
         for row in visits_raw:
             timestamp = datetime.fromisoformat(row["ts"])
             local_days.append(timestamp.weekday())
             local_hours.append(timestamp.hour)
             suspicious_count += row["is_suspicious"] == 1
+            if timestamp >= seven_days_ago:
+                current_clicks += 1
+                if row["ip_hash"]:
+                    current_visitors.add(row["ip_hash"])
+            elif timestamp >= fourteen_days_ago:
+                previous_clicks += 1
+                if row["ip_hash"]:
+                    previous_visitors.add(row["ip_hash"])
             sid = row["session_id"]
             if sid in displayed:
                 session_counts[sid] += 1
@@ -1054,7 +1707,9 @@ def analytics(code):
             "suspicious": suspicious_count,
             "curious": curious_count,
             "interested": interested_count,
-            "engaged": engaged_count
+            "engaged": engaged_count,
+            "clicks_trend": _compute_week_trend(current_clicks, previous_clicks),
+            "visitors_trend": _compute_week_trend(len(current_visitors), len(previous_visitors)),
         }
         
         # Get region distribution (grouped by continent) - using COUNT(*) for total clicks
@@ -1265,7 +1920,7 @@ def analytics_overview():
     if per_page not in (10, 25, 50, 100):
         per_page = 25
     page = max(1, request.args.get("page", 1, type=int))
-    states = ("Active", "High Interest", "Decaying", "Inactive")
+    states = ("Active", "High Interest", "Decaying", "Inactive", PAUSED_STATE)
     rules = ("standard", "progression", "password_protected")
     clauses = ["user_id = ?"]
     params = [user_id]
@@ -1273,8 +1928,11 @@ def analytics_overview():
         pattern = "%" + search.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
         clauses.append("(LOWER(code) LIKE LOWER(?) ESCAPE '!' OR LOWER(primary_url) LIKE LOWER(?) ESCAPE '!')")
         params.extend([pattern, pattern])
-    if state:
-        clauses.append("state = ?")
+    if state == PAUSED_STATE:
+        clauses.append("(manually_paused = 1 OR state = ?)")
+        params.append(state)
+    elif state:
+        clauses.append("state = ? AND COALESCE(manually_paused, 0) = 0")
         params.append(state)
     if behavior_rule:
         clauses.append("behavior_rule = ?")
@@ -1288,7 +1946,11 @@ def analytics_overview():
     offset = (page - 1) * per_page
     links = query_db(
         """SELECT id, code, primary_url, returning_url, cta_url,
-                  behavior_rule, state, created_at FROM links WHERE """
+                  behavior_rule, state, created_at, preview_title,
+                  preview_description, preview_image, behavior_rule_id,
+                  expires_at, auto_disabled,
+                  COALESCE(manually_paused, 0) AS manually_paused
+           FROM links WHERE """
         + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
         params + [per_page, offset],
     )
@@ -1352,11 +2014,12 @@ def analytics_overview():
     )
 
 @links_bp.route("/links/<code_id>/csv")
+@login_or_admin_required
 def export_csv(code_id):
     """Export link analytics as CSV"""
     link = query_db("SELECT * FROM links WHERE code = ?", [code_id], one=True)
 
-    if not link:
+    if not link or not _can_view_link_analytics(link):
         return "Link not found", 404
 
     # Reuse aggregation logic (simplified for export)
@@ -1461,16 +2124,16 @@ def export_csv(code_id):
     
     # Region
     for r in region_data:
-        writer.writerow(['Continent', r['location'], r['count']])
+        writer.writerow(['Continent', sanitize_csv_cell(r['location']), r['count']])
     
     # Cities
     for c in city_data:
         city_country = f"{c['city']}, {c['country']}" if c['country'] else c['city']
-        writer.writerow(['City', city_country, c['count']])
+        writer.writerow(['City', sanitize_csv_cell(city_country), c['count']])
         
     # Device
     for d in device_data:
-        writer.writerow(['Device', d['device'], d['count']])
+        writer.writerow(['Device', sanitize_csv_cell(d['device']), d['count']])
         
     # Hourly
     for h, c in hour_counts.items():
@@ -1489,15 +2152,15 @@ def export_csv(code_id):
 
 
 @links_bp.route("/links/<code_id>/export-excel")
-@login_required
+@login_or_admin_required
 def export_link_analytics_excel(code_id):
     """Export detailed visitor log as Excel"""
     # Import here to avoid circular imports
-    from admin_panel import track_user_activity
+    from admin_panel import track_user_activity, log_admin_activity
     
     try:
         link = query_db("SELECT * FROM links WHERE code = ?", [code_id], one=True)
-        if not link:
+        if not link or not _can_view_link_analytics(link):
             return "Link not found", 404
         
         # Use the same unique visitor logic as the analytics route
@@ -1572,7 +2235,10 @@ def export_link_analytics_excel(code_id):
         """
         
         # Track Excel export activity
-        track_user_activity(g.user["id"], "export_analytics", f"Exported detailed visitor log (Excel) for link: {code_id}")
+        if g.get("user"):
+            track_user_activity(g.user["id"], "export_analytics", f"Exported detailed visitor log (Excel) for link: {code_id}")
+        else:
+            log_admin_activity("export_analytics", "link", link["id"], f"Exported detailed visitor log (Excel) for link: {code_id}")
 
         return Response(
             html_content,

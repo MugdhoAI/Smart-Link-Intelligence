@@ -29,16 +29,17 @@
         </div>
         <div class="card-body p-4">
           <form method="POST" action="{{ url_for('user.update_settings') }}" id="settingsForm">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="row g-3">
               <div class="col-md-6">
-                <label class="form-label fw-semibold">Username</label>
-                <input type="text" name="username" class="form-control" value="{{ g.user.username }}" readonly>
+                <label for="settingsUsername" class="form-label fw-semibold">Username</label>
+                <input type="text" name="username" id="settingsUsername" class="form-control" value="{{ g.user.username }}" readonly>
                 <div class="form-text">Username cannot be changed</div>
               </div>
 
               <div class="col-md-6">
-                <label class="form-label fw-semibold">Email Address</label>
-                <input type="email" name="email" class="form-control" value="{{ g.user.email or '' }}"
+                <label for="settingsEmail" class="form-label fw-semibold">Email Address</label>
+                <input type="email" name="email" id="settingsEmail" class="form-control" value="{{ g.user.email or '' }}"
                   placeholder="your-email@example.com">
                 <div class="form-text">Used for notifications and account recovery</div>
               </div>
@@ -51,16 +52,24 @@
               </div>
 
               <div class="col-md-6">
-                <label class="form-label fw-semibold">Current Password</label>
-                <input type="password" name="current_password" class="form-control"
+                <label for="currentPassword" class="form-label fw-semibold">Current Password</label>
+                <input type="password" name="current_password" id="currentPassword" class="form-control"
                   placeholder="Enter current password">
                 <div class="form-text">Required to change password</div>
               </div>
 
               <div class="col-md-6">
-                <label class="form-label fw-semibold">New Password</label>
-                <input type="password" name="new_password" class="form-control" placeholder="Enter new password">
-                <div class="form-text">Leave blank to keep current password</div>
+                <label for="newPassword" class="form-label fw-semibold">New Password</label>
+                <input type="password" name="new_password" id="newPassword" class="form-control" placeholder="Enter new password">
+                <div class="form-text">Leave blank to keep current password. At least 8 characters, with
+                  uppercase, lowercase, a number and a special character.</div>
+              </div>
+
+              <div class="col-md-6">
+                <label for="confirmNewPassword" class="form-label fw-semibold">Confirm New Password</label>
+                <input type="password" name="confirm_new_password" id="confirmNewPassword" class="form-control"
+                  placeholder="Repeat new password">
+                <div class="form-text">Required when changing your password</div>
               </div>
 
               <div class="col-12 mt-4">
@@ -85,23 +94,24 @@
         </div>
         <div class="card-body p-4">
           <form method="POST" action="{{ url_for('user.update_preferences') }}" id="preferencesForm">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="row g-3">
               <div class="col-md-6">
-                <label class="form-label fw-semibold">Default Link Behavior</label>
-                <select name="default_behavior" class="form-select">
-                  <option value="standard">Standard Redirect</option>
-                  <option value="progression">Progression Redirect</option>
+                <label for="defaultBehavior" class="form-label fw-semibold">Default Link Behavior</label>
+                <select name="default_behavior" id="defaultBehavior" class="form-select">
+                  <option value="standard" {% if preferences.default_behavior == 'standard' %}selected{% endif %}>Standard Redirect</option>
+                  <option value="progression" {% if preferences.default_behavior == 'progression' %}selected{% endif %}>Progression Redirect</option>
                 </select>
                 <div class="form-text">Default behavior for new links</div>
               </div>
 
               <div class="col-md-6">
-                <label class="form-label fw-semibold">Analytics Retention</label>
-                <select name="analytics_retention" class="form-select">
-                  <option value="30">30 Days</option>
-                  <option value="90" selected>90 Days</option>
-                  <option value="365">1 Year</option>
-                  <option value="0">Forever</option>
+                <label for="analyticsRetention" class="form-label fw-semibold">Analytics Retention</label>
+                <select name="analytics_retention" id="analyticsRetention" class="form-select">
+                  <option value="30" {% if preferences.analytics_retention == 30 %}selected{% endif %}>30 Days</option>
+                  <option value="90" {% if preferences.analytics_retention == 90 %}selected{% endif %}>90 Days</option>
+                  <option value="365" {% if preferences.analytics_retention == 365 %}selected{% endif %}>1 Year</option>
+                  <option value="0" {% if preferences.analytics_retention == 0 %}selected{% endif %}>Forever</option>
                 </select>
                 <div class="form-text">How long to keep analytics data</div>
               </div>
@@ -109,18 +119,18 @@
               <div class="col-12">
                 <div class="form-check form-switch">
                   <input class="form-check-input" type="checkbox" name="email_notifications" id="emailNotifications"
-                    checked>
+                    {% if preferences.email_notifications %}checked{% endif %}>
                   <label class="form-check-label fw-semibold" for="emailNotifications">
                     Email Notifications
                   </label>
-                  <div class="form-text">Receive email updates about your links and account</div>
+                  <div class="form-text">Receive optional email updates about your links and account. Security emails such as password reset are always sent.</div>
                 </div>
               </div>
 
               <div class="col-12">
                 <div class="form-check form-switch">
                   <input class="form-check-input" type="checkbox" name="auto_generate_codes" id="autoGenerateCodes"
-                    checked>
+                    {% if preferences.auto_generate_codes %}checked{% endif %}>
                   <label class="form-check-label fw-semibold" for="autoGenerateCodes">
                     Auto-generate Link Codes
                   </label>
@@ -244,7 +254,7 @@
         <h5 class="modal-title">
           <i class="bi bi-exclamation-triangle me-2"></i>Delete Account
         </h5>
-        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
       </div>
       <div class="modal-body">
         <div class="alert alert-danger">
@@ -253,6 +263,7 @@
         </div>
         <p>To confirm account deletion, please type your username below:</p>
         <form method="POST" action="{{ url_for('user.delete_account') }}" id="deleteAccountForm">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <div class="mb-3">
             <input type="text" name="confirm_username" class="form-control" placeholder="Enter your username" required>
           </div>

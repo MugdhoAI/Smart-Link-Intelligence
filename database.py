@@ -5,18 +5,31 @@ Database connection, queries, and setup functions
 
 import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from flask import g
 from config import DATABASE
+
+
+BUSY_TIMEOUT_MS = 10_000
+
+
+def connect_db(database=None):
+    """Open a SQLite connection with the app's timeout settings."""
+    conn = sqlite3.connect(
+        DATABASE if database is None else database,
+        timeout=BUSY_TIMEOUT_MS / 1000,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    # Enable WAL mode for better concurrency
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
 
 
 def get_db():
     """Get database connection"""
     if "db" not in g:
-        g.db = sqlite3.connect(DATABASE, timeout=10) # 10 seconds timeout
-        g.db.row_factory = sqlite3.Row
-        
-        # Enable WAL mode for better concurrency
-        g.db.execute("PRAGMA journal_mode=WAL")
+        g.db = connect_db()
     return g.db
 
 
@@ -29,10 +42,11 @@ def query_db(query: str, args=None, one=False):
 
 
 def execute_db(query: str, args=None):
-    """Execute database command"""
+    """Execute database command and return the affected row count."""
     db = get_db()
-    db.execute(query, args or [])
+    cur = db.execute(query, args or [])
     db.commit()
+    return cur.rowcount
 
 
 def close_db(error):
@@ -44,7 +58,7 @@ def close_db(error):
 
 def ensure_column(table_name, column_name, column_definition):
     """Ensure a column exists in a table"""
-    conn = sqlite3.connect(DATABASE)
+    conn = connect_db()
     try:
         conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_definition}")
         conn.commit()
@@ -58,8 +72,7 @@ def ensure_column(table_name, column_name, column_definition):
 
 def ensure_db():
     """Ensure database and tables exist"""
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
+    conn = connect_db()
 
     # Users table
     conn.execute("""
@@ -93,6 +106,7 @@ def ensure_db():
             auto_disabled INTEGER DEFAULT 0,
             ddos_detected_at TEXT,
             expires_at TEXT,
+            max_clicks INTEGER,
             FOREIGN KEY(user_id) REFERENCES users(id),
             FOREIGN KEY(behavior_rule_id) REFERENCES behavior_rules(id)
         )
@@ -191,11 +205,16 @@ def ensure_db():
     ensure_column("users", "premium_expires_at", "premium_expires_at TEXT")
     ensure_column("users", "premium_expires_at", "premium_expires_at TEXT")
     ensure_column("links", "expires_at", "expires_at TEXT")
+    ensure_column("links", "max_clicks", "max_clicks INTEGER")
 
     # Ensure links preview image and metadata columns
     ensure_column("links", "preview_image", "preview_image TEXT")
     ensure_column("links", "preview_title", "preview_title TEXT")
     ensure_column("links", "preview_description", "preview_description TEXT")
+
+    # Manual pause flag (#61). Kept separately from "state" because visit-driven
+    # state evaluation and DDoS recovery rewrite "state".
+    ensure_column("links", "manually_paused", "manually_paused INTEGER DEFAULT 0")
 
     # Ensure behavior_rules columns
     ensure_column("behavior_rules", "requests_per_ip_per_minute", "requests_per_ip_per_minute INTEGER DEFAULT 60")
@@ -233,5 +252,102 @@ def ensure_db():
         )
     """)
     
+    # Per-user application preferences (Settings page)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_preferences (
+            user_id INTEGER PRIMARY KEY,
+            default_behavior TEXT NOT NULL DEFAULT 'standard',
+            analytics_retention INTEGER NOT NULL DEFAULT 90,
+            email_notifications INTEGER NOT NULL DEFAULT 1,
+            auto_generate_codes INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT DEFAULT (datetime('now')),
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+    """)
+
+    # Indexes for hot-path queries
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_link_id_ts ON visits(link_id, ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_link_id_session_id ON visits(link_id, session_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_links_user_id_created_at ON links(user_id, created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_ddos_events_link_id_detected_at ON ddos_events(link_id, detected_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_notification_dismissals_user_id_notification_id ON notification_dismissals(user_id, notification_id)")
+
     conn.commit()
     conn.close()
+
+# Defaults shown on the Settings page before a user saves anything.
+# They match the values the form used to hard-code in the template.
+DEFAULT_PREFERENCES = {
+    "default_behavior": "standard",
+    "analytics_retention": 90,
+    "email_notifications": 1,
+    "auto_generate_codes": 1,
+}
+
+
+def get_user_preferences(user_id):
+    """Return a user's saved preferences, or the defaults if none saved."""
+    row = query_db(
+        "SELECT default_behavior, analytics_retention, email_notifications, "
+        "auto_generate_codes FROM user_preferences WHERE user_id = ?",
+        [user_id],
+        one=True,
+    )
+    if row is None:
+        return dict(DEFAULT_PREFERENCES)
+    return {key: row[key] for key in DEFAULT_PREFERENCES}
+
+
+def save_user_preferences(user_id, preferences):
+    """Insert or update a user's preferences (one row per user)."""
+    execute_db(
+        """
+        INSERT INTO user_preferences (
+            user_id, default_behavior, analytics_retention,
+            email_notifications, auto_generate_codes, updated_at
+        ) VALUES (?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(user_id) DO UPDATE SET
+            default_behavior = excluded.default_behavior,
+            analytics_retention = excluded.analytics_retention,
+            email_notifications = excluded.email_notifications,
+            auto_generate_codes = excluded.auto_generate_codes,
+            updated_at = excluded.updated_at
+        """,
+        [
+            user_id,
+            preferences["default_behavior"],
+            preferences["analytics_retention"],
+            preferences["email_notifications"],
+            preferences["auto_generate_codes"],
+        ],
+    )
+
+
+def prune_expired_visits(user_id=None):
+    """Delete visits older than each owner's analytics retention.
+
+    A retention of 0 means keep visits forever. With no user_id, every
+    user who saved a retention preference is pruned. Returns the number
+    of visits deleted.
+    """
+    if user_id is None:
+        rows = query_db(
+            "SELECT user_id FROM user_preferences "
+            "WHERE analytics_retention > 0"
+        )
+        return sum(prune_expired_visits(row["user_id"]) for row in rows)
+
+    row = query_db(
+        "SELECT analytics_retention FROM user_preferences WHERE user_id = ?",
+        [user_id],
+        one=True,
+    )
+    if row is None or not row["analytics_retention"]:
+        return 0
+    retention = row["analytics_retention"]
+    cutoff = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=retention)).isoformat()
+    return execute_db(
+        "DELETE FROM visits WHERE ts < ? AND link_id IN "
+        "(SELECT id FROM links WHERE user_id = ?)",
+        [cutoff, user_id],
+    )

@@ -6,14 +6,79 @@ Login, signup, logout, and related functionality
 import re
 import sqlite3
 from datetime import datetime, timedelta
-from flask import Blueprint, render_template, request, redirect, url_for, flash, session, jsonify, g
+from flask import Blueprint, render_template, request, redirect, url_for, flash, session, jsonify, g, current_app
 from werkzeug.security import generate_password_hash, check_password_hash
-from database import query_db, execute_db
+from database import query_db, execute_db, get_user_preferences
+from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from config import USER_SESSION_KEY
-from utils import send_email
+from utils import send_email, validate_password_strength
 
 auth_bp = Blueprint('auth', __name__)
 
+
+def send_optional_email(user_id, to_email, subject, html_content):
+    """Send a non-security email only if the user opted in to them."""
+    if not get_user_preferences(user_id)["email_notifications"]:
+        return False
+    send_email(to_email=to_email, subject=subject, html_content=html_content)
+    return True
+
+
+def validate_password(password):
+    """Validate password strength and return a list of errors."""
+    errors = []
+
+    if len(password) < 8:
+        errors.append("Password must be at least 8 characters long")
+    if not re.search(r'[A-Z]', password):
+        errors.append("Password must contain at least one uppercase letter")
+    if not re.search(r'[a-z]', password):
+        errors.append("Password must contain at least one lowercase letter")
+    if not re.search(r'\d', password):
+        errors.append("Password must contain at least one number")
+    if not re.search(r'[!@#$%^&*(),.?":{}|<>]', password):
+        errors.append("Password must contain at least one special character")
+
+    return errors
+
+
+def generate_password_reset_token(user):
+    serializer = URLSafeTimedSerializer(
+        current_app.secret_key,
+        salt="password-reset"
+    )
+
+    return serializer.dumps({
+        "user_id": user["id"],
+        "password_hash": user["password_hash"][-16:]
+    })
+
+
+def verify_password_reset_token(token):
+    serializer = URLSafeTimedSerializer(
+        current_app.secret_key,
+        salt="password-reset"
+    )
+
+    try:
+        data = serializer.loads(token, max_age=3600)
+
+        user = query_db(
+            "SELECT * FROM users WHERE id = ?",
+            [data["user_id"]],
+            one=True
+        )
+
+        if not user:
+            return None
+
+        if user["password_hash"][-16:] != data["password_hash"]:
+            return None
+
+        return user
+
+    except (BadSignature, SignatureExpired, KeyError, TypeError, ValueError):
+        return None
 
 @auth_bp.route("/signup", methods=["GET", "POST"])
 def signup():
@@ -57,18 +122,9 @@ def signup():
             elif query_db("SELECT id FROM users WHERE email = ?", [email], one=True):
                 errors.append("Email address already registered")
 
-        # Password validation
+        # Password validation (same rules as the Settings password change)
         if password:
-            if len(password) < 8:
-                errors.append("Password must be at least 8 characters long")
-            if not re.search(r'[A-Z]', password):
-                errors.append("Password must contain at least one uppercase letter")
-            if not re.search(r'[a-z]', password):
-                errors.append("Password must contain at least one lowercase letter")
-            if not re.search(r'\d', password):
-                errors.append("Password must contain at least one number")
-            if not re.search(r'[!@#$%^&*(),.?":{}|<>]', password):
-                errors.append("Password must contain at least one special character")
+            errors.extend(validate_password_strength(password))
 
         # Password confirmation validation
         if password and confirm_password and password != confirm_password:
@@ -87,23 +143,22 @@ def signup():
                 [username_lower, email, generate_password_hash(password)],
             )
             
-            # Send Welcome Email
+            user = query_db("SELECT id FROM users WHERE username = ?", [username_lower], one=True)
+
             html_content = render_template(
                 "emails/welcome.html",
                 username=username,
                 host_url=request.host_url,
                 current_year=datetime.now().year
             )
-
-            # Send Welcome Email
-            send_email(
+            send_optional_email(
+                user["id"],
                 to_email=email,
                 subject="Welcome to Smart Link Intelligence!",
                 html_content=html_content
             )
-            
+
             # Log the user in automatically
-            user = query_db("SELECT id FROM users WHERE username = ?", [username_lower], one=True)
             session[USER_SESSION_KEY] = user["id"]
             
             # Track user registration activity
@@ -132,37 +187,54 @@ def signup():
 @auth_bp.route("/check-availability", methods=["POST"])
 def check_availability():
     """AJAX endpoint to check username/email availability during signup"""
-    data = request.get_json()
-    field_type = data.get("type")  # "username" or "email"
-    value = data.get("value", "").strip()
-    
+    data = request.get_json(silent=True) or {}
+
+    if not isinstance(data, dict):
+        return jsonify({"available": False, "message": "Invalid request"}), 400
+
+    field_type = data.get("type")
+    value = data.get("value")
+
+    if not isinstance(field_type, str) or not isinstance(value, str):
+        return jsonify({"available": False, "message": "Invalid request"}), 400
+
+    value = value.strip()
+
     if not value:
-        return jsonify({"available": False, "message": "Value is required"})
-    
+        return jsonify({"available": False, "message": "Value is required"}), 400
+
     if field_type == "username":
-        value = value.lower()
         if not re.match(r'^[a-zA-Z0-9_]{3,20}$', value):
-            return jsonify({"available": False, "message": "Invalid username format"})
-        
-        exists = query_db("SELECT id FROM users WHERE username = ?", [value], one=True)
+            return jsonify({"available": False, "message": "Invalid username format"}), 400
+
+        value = value.lower()
+        exists = query_db(
+            "SELECT id FROM users WHERE username = ?", [value], one=True
+        )
+
         if exists:
             return jsonify({"available": False, "message": "Username already taken"})
-        else:
-            return jsonify({"available": True, "message": "Username available"})
-            
+
+        return jsonify({"available": True, "message": "Username available"})
+
     elif field_type == "email":
-        value = value.lower()
         email_pattern = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
+
         if not re.match(email_pattern, value):
-            return jsonify({"available": False, "message": "Invalid email format"})
-        
-        exists = query_db("SELECT id FROM users WHERE email = ?", [value], one=True)
+            return jsonify({"available": False, "message": "Invalid email format"}), 400
+
+        value = value.lower()
+        exists = query_db(
+            "SELECT id FROM users WHERE email = ?", [value], one=True
+        )
+
         if exists:
             return jsonify({"available": False, "message": "Email already registered"})
-        else:
-            return jsonify({"available": True, "message": "Email available"})
-    
-    return jsonify({"available": False, "message": "Invalid request"})
+
+        return jsonify({"available": True, "message": "Email available"})
+
+    return jsonify({"available": False, "message": "Invalid request"}), 400
+
 
 
 @auth_bp.route("/login", methods=["GET", "POST"])
@@ -243,3 +315,91 @@ def logout():
     session.pop(USER_SESSION_KEY, None)
     flash("Logged out", "info")
     return redirect(url_for("auth.login"))
+
+
+@auth_bp.route("/forgot-password", methods=["GET", "POST"])
+def forgot_password():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+
+        user = query_db(
+            "SELECT * FROM users WHERE email = ?",
+            [email],
+            one=True
+        )
+
+        if user:
+            token = generate_password_reset_token(user)
+
+            reset_url = url_for(
+                "auth.reset_password",
+                token=token,
+                _external=True
+            )
+
+            html_content = render_template(
+                "emails/password_reset.html",
+                username=user["username"],
+                reset_url=reset_url,
+                current_year=datetime.now().year
+            )
+
+            send_email(
+                user["email"],
+                "Reset Your Smart Link Intelligence Password",
+                html_content,
+                mock_full_content=True
+            )
+
+            from admin_panel import track_user_activity
+            track_user_activity(user["id"], "password_reset_requested")
+
+        flash(
+            "If an account exists for that email, we've sent a reset link",
+            "info"
+        )
+        return redirect(url_for("auth.forgot_password"))
+
+    return render_template("forgot_password.html")
+
+
+@auth_bp.route("/reset-password/<token>", methods=["GET", "POST"])
+def reset_password(token):
+    user = verify_password_reset_token(token)
+
+    if not user:
+        flash(
+            "This password reset link is invalid or has expired. Please request a new one.",
+            "danger"
+        )
+        return redirect(url_for("auth.forgot_password"))
+
+    if request.method == "POST":
+        password = request.form.get("password", "")
+        confirm_password = request.form.get("confirm_password", "")
+
+        errors = validate_password(password)
+
+        if password != confirm_password:
+            errors.append("Passwords do not match")
+
+        if errors:
+            for error in errors:
+                flash(error, "danger")
+
+            return render_template("reset_password.html", token=token)
+
+        new_password_hash = generate_password_hash(password)
+
+        execute_db(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            [new_password_hash, user["id"]]
+        )
+
+        from admin_panel import track_user_activity
+        track_user_activity(user["id"], "password_reset_completed")
+
+        flash("Your password has been reset successfully. Please log in.", "success")
+        return redirect(url_for("auth.login"))
+
+    return render_template("reset_password.html", token=token)

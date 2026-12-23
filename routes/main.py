@@ -4,14 +4,29 @@ Landing page, dashboard, maintenance, documentation, and chat
 """
 
 import os
-from flask import Blueprint, render_template, request, redirect, url_for, g, jsonify, session, flash, send_file, current_app
+from flask import Blueprint, render_template, request, redirect, url_for, g, jsonify, session, flash, send_file, current_app, abort
 from datetime import datetime
 from decorators import login_required
-from database import query_db
+from database import query_db, get_user_preferences
 from config import MEMBERSHIP_TIERS, USER_SESSION_KEY
 from chatbot import get_chat_response
 
 main_bp = Blueprint('main', __name__)
+
+
+@main_bp.route("/health")
+def health():
+    """Unauthenticated health check for Docker/Render/uptime probes.
+
+    Runs the lightest possible query so a 200 means both the web
+    process and SQLite are responsive. Internal error details are
+    deliberately not returned to anonymous callers.
+    """
+    try:
+        query_db("SELECT 1", one=True)
+    except Exception:
+        return jsonify({"status": "error", "database": "unavailable"}), 503
+    return jsonify({"status": "ok", "database": "ok"}), 200
 
 
 @main_bp.route("/")
@@ -92,7 +107,8 @@ def index():
                            new_link=new_link,
                            tier_info=tier_info,
                            link_count=link_count,
-                           user_tier=user_tier)
+                           user_tier=user_tier,
+                           preferences=get_user_preferences(g.user["id"]))
 
 
 @main_bp.route("/terms")
@@ -147,10 +163,13 @@ def chat():
     # Import here to avoid circular imports
     from admin_panel import track_user_activity
     
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid request payload"}), 400
     message = data.get("message")
-    if not message:
-        return jsonify({"error": "No message provided"}), 400
+    if not isinstance(message, str) or not message.strip():
+        return jsonify({"error": "Message must be a non-empty string"}), 400
+    message = message.strip()[:500]
     
     response = get_chat_response(message)
     
@@ -164,16 +183,13 @@ def chat():
 @main_bp.route("/brochure")
 def brochure():
     """Download the brochure PDF"""
-    try:
-        # File is in the root directory (same level as app.py)
-        # current_app.root_path points to the folder containing app.py
-        file_path = os.path.join(current_app.root_path, 'brochure.pdf')
-        
-        if not os.path.exists(file_path):
-            flash("Brochure file not found.", "danger")
-            return redirect(url_for("main.index"))
+    file_path = os.path.join(current_app.root_path, 'brochure.pdf')
 
-        return send_file(file_path, as_attachment=True, download_name="Binaryfy_Brochure.pdf")
-    except Exception as e:
-        print(f"Error serving brochure: {e}")
-        return redirect(url_for("main.index"))
+    if not os.path.isfile(file_path):
+        abort(404)
+
+    return send_file(
+        file_path,
+        as_attachment=True,
+        download_name="Binaryfy_Brochure.pdf"
+    )

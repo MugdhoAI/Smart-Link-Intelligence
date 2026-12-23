@@ -89,28 +89,38 @@
         </div>
         <div class="card-body">
           <form method="POST" action="{{ url_for('links.create') }}" id="linkCreateForm" enctype="multipart/form-data">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <!-- Basic Information -->
             <div class="row g-3 mb-4">
               <div class="col-12">
-                <label class="form-label fw-semibold">
+                <label for="primaryUrl" class="form-label fw-semibold">
                   <i class="bi bi-link me-1"></i>Original URL <span class="text-danger">*</span>
                 </label>
-                <input type="url" name="primary_url" class="form-control form-control-lg"
+                <input type="url" name="primary_url" id="primaryUrl" class="form-control form-control-lg"
                   placeholder="https://example.com/your-long-url" required>
                 <div class="form-text">Enter the full URL you want to shorten and track</div>
               </div>
 
               <div class="col-md-6">
-                <label class="form-label fw-semibold">
-                  <i class="bi bi-tag me-1"></i>Custom Alias (Optional)
+                <label for="customAlias" class="form-label fw-semibold">
+                  <i class="bi bi-tag me-1"></i>Custom Alias{% if preferences.auto_generate_codes %} (Optional){% else %} <span class="text-danger">*</span>{% endif %}
                 </label>
-                <input type="text" name="code" class="form-control form-control-lg" placeholder="my-custom-link"
-                  maxlength="24">
-                <div class="form-text">Leave blank for auto-generated code</div>
+                <input type="text" name="code" id="customAlias" class="form-control form-control-lg" placeholder="my-custom-link"
+                  maxlength="24"{% if not preferences.auto_generate_codes %} required{% endif %}>
+                <div class="form-text">{% if preferences.auto_generate_codes %}Leave blank for auto-generated code{% else %}Required, auto-generate link codes is off in your preferences{% endif %}</div>
               </div>
 
               <div class="col-md-6">
-                <label class="form-label fw-semibold">
+                <label for="maxClicks" class="form-label fw-semibold">
+                  <i class="bi bi-cursor me-1"></i>Max Clicks (Optional)
+                </label>
+                <input type="number" name="max_clicks" id="maxClicks" class="form-control form-control-lg"
+                  placeholder="Leave blank for no limit" min="1" step="1">
+                <div class="form-text">Link expires after this many visits</div>
+              </div>
+
+              <div class="col-md-6">
+                <label for="securityProfileId" class="form-label fw-semibold">
                   <i class="bi bi-shield-lock me-1"></i>Security Profile
                   {% if user_tier != 'elite_pro' %}
                   <i class="bi bi-lock-fill text-muted ms-1" title="Elite Pro Feature"></i>
@@ -165,7 +175,7 @@
                   <div class="row g-3">
                     <!-- Image Upload -->
                     <div class="col-md-6">
-                      <label class="form-label fw-semibold small mb-1">
+                      <label for="previewImageInput" class="form-label fw-semibold small mb-1">
                         <i class="bi bi-cloud-arrow-up text-primary me-1"></i>Upload Picture / Logo (Optional)
                       </label>
                       <input type="file" name="preview_image" id="previewImageInput"
@@ -176,7 +186,7 @@
 
                     <!-- Or Image URL -->
                     <div class="col-md-6">
-                      <label class="form-label fw-semibold small mb-1">
+                      <label for="previewImageUrlInput" class="form-label fw-semibold small mb-1">
                         <i class="bi bi-link-45deg text-primary me-1"></i>Or Image URL (Optional)
                       </label>
                       <input type="url" name="preview_image_url" id="previewImageUrlInput" class="form-control"
@@ -186,7 +196,7 @@
 
                     <!-- Custom Title -->
                     <div class="col-md-6">
-                      <label class="form-label fw-semibold small mb-1">
+                      <label for="previewTitleInput" class="form-label fw-semibold small mb-1">
                         <i class="bi bi-fonts text-primary me-1"></i>Custom Preview Title (Optional)
                       </label>
                       <input type="text" name="preview_title" id="previewTitleInput" class="form-control"
@@ -196,7 +206,7 @@
 
                     <!-- Custom Description -->
                     <div class="col-md-6">
-                      <label class="form-label fw-semibold small mb-1">
+                      <label for="previewDescInput" class="form-label fw-semibold small mb-1">
                         <i class="bi bi-card-text text-primary me-1"></i>Custom Preview Description (Optional)
                       </label>
                       <input type="text" name="preview_description" id="previewDescInput" class="form-control"
@@ -389,13 +399,13 @@
             <!-- Redirect Configuration -->
             <div class="row g-3 mb-4">
               <div class="col-12">
-                <label class="form-label fw-semibold">
+                <label for="behaviorRule" class="form-label fw-semibold">
                   <i class="bi bi-diagram-3 me-1"></i>Redirect Configuration
                 </label>
                 <select class="form-select form-select-lg" name="behavior_rule" id="behaviorRule"
                   onchange="showHideFields()">
-                  <option value="standard" selected>Standard Redirect (Same destination)</option>
-                  <option value="progression" {% if user_tier=='free' %}disabled{% endif %}>
+                  <option value="standard" {% if preferences.default_behavior != 'progression' or user_tier == 'free' %}selected{% endif %}>Standard Redirect (Same destination)</option>
+                  <option value="progression" {% if preferences.default_behavior == 'progression' and user_tier != 'free' %}selected{% endif %} {% if user_tier=='free' %}disabled{% endif %}>
                     Progressive Redirect {% if user_tier == 'free' %}(Elite Feature 🔒){% else %}(Different URLs for
                     different behaviors){% endif %}
                   </option>
@@ -416,10 +426,10 @@
                 </div>
               </div>
               <div class="col-md-12">
-                <label class="form-label fw-semibold">
+                <label for="accessPassword" class="form-label fw-semibold">
                   <i class="bi bi-key me-1"></i>Access Password <span class="text-danger">*</span>
                 </label>
-                <input type="password" name="password" class="form-control"
+                <input type="password" name="password" id="accessPassword" class="form-control"
                   placeholder="Enter a password to lock this link" autocomplete="new-password">
                 <div class="form-text">Make sure to remember this password</div>
               </div>
@@ -434,18 +444,18 @@
                 </div>
               </div>
               <div class="col-md-6">
-                <label class="form-label fw-semibold">
+                <label for="returningUrl" class="form-label fw-semibold">
                   <i class="bi bi-arrow-repeat me-1"></i>Returning Visitor URL <span class="text-danger">*</span>
                 </label>
-                <input type="url" name="returning_url" class="form-control"
+                <input type="url" name="returning_url" id="returningUrl" class="form-control"
                   placeholder="https://example.com/returning-users">
                 <div class="form-text">For users who return within the configured time window</div>
               </div>
               <div class="col-md-6">
-                <label class="form-label fw-semibold">
+                <label for="ctaUrl" class="form-label fw-semibold">
                   <i class="bi bi-fire me-1"></i>CTA URL (Highly Engaged) <span class="text-danger">*</span>
                 </label>
-                <input type="url" name="cta_url" class="form-control" placeholder="https://example.com/call-to-action">
+                <input type="url" name="cta_url" id="ctaUrl" class="form-control" placeholder="https://example.com/call-to-action">
                 <div class="form-text">For highly engaged users (multiple clicks)</div>
               </div>
             </div>
@@ -538,14 +548,29 @@
 
 <script>
   function copyToClipboard(text, element) {
-    navigator.clipboard.writeText(text).then(() => {
+    if (typeof window.copyTextToClipboard !== 'function') {
+      return;
+    }
+    window.copyTextToClipboard(text, {
+      successMessage: 'Short link copied to clipboard.'
+    }).then(function (result) {
+      if (!result || !result.ok || !element) return;
+      const originalHtml = element.innerHTML;
       const originalClass = element.className;
-      element.className = 'bi bi-check2 text-success fs-4';
-      setTimeout(() => {
-        element.className = originalClass;
-      }, 2000);
-    }).catch(err => {
-      console.error('Failed to copy: ', err);
+      if (element.tagName === 'BUTTON') {
+        element.innerHTML = '<i class="bi bi-check2 me-2"></i>Copied!';
+        element.classList.add('btn-success', 'text-white');
+        element.classList.remove('btn-light', 'text-primary');
+        setTimeout(() => {
+          element.innerHTML = originalHtml;
+          element.className = originalClass;
+        }, 2000);
+      } else {
+        element.className = 'bi bi-check2 text-success fs-4';
+        setTimeout(() => {
+          element.className = originalClass;
+        }, 2000);
+      }
     });
   }
 
@@ -694,15 +719,20 @@
       }
       window.open(u, '_blank');
     } else {
-      alert('Please enter a target URL first.');
+      if (typeof window.showToast === 'function') {
+        window.showToast('Please enter a target URL first.', 'warning');
+      }
     }
   }
 
   function copyPreviewLink(btn) {
     const linkEl = document.getElementById('previewGeneratedLink');
-    if (!linkEl) return;
+    if (!linkEl || typeof window.copyTextToClipboard !== 'function') return;
     const textToCopy = linkEl.textContent.trim().replace(/\s+/g, '');
-    navigator.clipboard.writeText(textToCopy).then(() => {
+    window.copyTextToClipboard(textToCopy, {
+      successMessage: 'Short link copied to clipboard.'
+    }).then(function (result) {
+      if (!result || !result.ok || !btn) return;
       const origHtml = btn.innerHTML;
       btn.innerHTML = '<i class="bi bi-check2"></i> Copied!';
       btn.classList.remove('btn-success', 'btn-primary');
